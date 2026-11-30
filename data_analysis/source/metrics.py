@@ -1,14 +1,18 @@
 import ast
 import pandas as pd
+from source.model_multi import learn
+
+data = pd.read_csv("nofaults.csv")
+det = learn(data)
 
 # Dummy detection function
 def detect(df):
     # add empty lists to predicted_faults column
-    df["predicted_faults"] = [[] for _ in range(len(df))]
+    df["predicted_faults"] = [faults for faults in det.alarms(df)]
     return df
 
 # 1. Load the dataset and run your detection function
-df = pd.read_csv("three_faults.csv")
+df = pd.read_csv("variable_setpoints.csv")
 df = detect(df)
 
 fault_names = [

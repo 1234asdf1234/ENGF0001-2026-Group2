@@ -4,13 +4,11 @@ import threading
 import pandas as pd
 import paho.mqtt.client as mqtt
 
-from analysis_alt import change_params
-
 import sys
 
 BROKER = "engf0001.cs.ucl.ac.uk"
 TOPIC = "bioreactor_sim/variable_setpoints/telemetry/summary"
-MAX_ENTRIES = 1200
+MAX_ENTRIES = 10000
 
 # This DataFrame contains the most recent MAX_ENTRIES MQTT messages.
 df = pd.DataFrame()
@@ -30,34 +28,7 @@ def append_record(record: dict) -> None:
 
 
     # Determine whether this record contains any faults.
-    last_active = record.get("faults", {}).get("last_active", [])
-
-    # only extract faulty entries ith faulty streams, except variable_setpoints
-    '''
-    if "fault" in TOPIC and "nofaults" not in TOPIC:
-        # Faults listed in last_active
-        has_active_fault = (
-            last_active is not None
-            and isinstance(last_active, (list, tuple, set))
-            and len(last_active) > 0
-        )
-
-        # Fault counts (e.g. heater_power_loss, ph_offset_bias)
-        fault_count_columns = [
-            col for col in row.columns
-            if col.startswith("faults.counts.")
-        ]
-
-        has_counted_fault = False
-        if fault_count_columns:
-            counts = row[fault_count_columns].fillna(0)
-            has_counted_fault = (counts > 0).any(axis=None)
-
-        # Ignore records without faults
-        if not (has_active_fault or has_counted_fault):
-            print(f"Received but ignored due to no faults occur, now have {len(df)} entries.")
-            return
-    '''
+    # last_active = record.get("faults", {}).get("last_active", [])
 
     print(f"Received and stored, now have {len(df)} entries")
     # concat aligns columns, so messages with different JSON fields are supported.
