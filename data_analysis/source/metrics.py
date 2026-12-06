@@ -1,8 +1,8 @@
 import ast
 import pandas as pd
-from source.model_multi import learn
+from refactored_model import *
 
-data = pd.read_csv("nofaults.csv")
+data = pd.read_csv("nofaults_large.csv")
 det = learn(data)
 
 # Dummy detection function
@@ -12,7 +12,7 @@ def detect(df):
     return df
 
 # 1. Load the dataset and run your detection function
-df = pd.read_csv("variable_setpoints.csv")
+df = pd.read_csv("three_faults_large.csv")
 df = detect(df)
 
 fault_names = [
