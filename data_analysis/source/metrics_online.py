@@ -1,18 +1,20 @@
+import ast
+from collections import deque
 import json
 import threading
-import ast
 from pathlib import Path
 
 import pandas as pd
 import paho.mqtt.client as mqtt
 
-from model_multi import learn
+from refactored_model import detect, learn
 
 
 BROKER = "engf0001.cs.ucl.ac.uk"
 # default to fetching variable_setpoints, though program halts if no argument given
 TOPIC = "bioreactor_sim/variable_setpoints/telemetry/summary"
-MAX_ENTRIES = 100
+# Ephemeral sliding context window required by stateless detect() for ARX lags and latches.
+DETECT_WINDOW = 300
 
 FAULT_NAMES = [
 	"therm_voltage_bias",
@@ -20,26 +22,36 @@ FAULT_NAMES = [
 	"ph_offset_bias",
 ]
 
-# Rolling online buffer and stop event.
-df = pd.DataFrame()
+# Ephemeral inference context, streaming metric counters, and stop event.
+_context_rows: deque[dict] = deque(maxlen=DETECT_WINDOW)
+_per_fault_counts: dict[str, dict[str, int]] = {}
+_overall_counts: dict[str, int] = {}
+_rows_evaluated = 0
 disconnected = threading.Event()
-detector_model = None
 
 
-def append_record(record: dict) -> None:
-	"""Flatten one decoded JSON message and append it to the rolling DataFrame."""
-	global df
+def _reset_state() -> None:
+	"""Reset streaming counters and ephemeral inference context."""
+	global _rows_evaluated
+	_context_rows.clear()
+	_per_fault_counts.clear()
+	for fault in FAULT_NAMES:
+		_per_fault_counts[fault] = {"tp": 0, "fp": 0, "tn": 0, "fn": 0}
+	_overall_counts.clear()
+	_overall_counts.update({"tp": 0, "fp": 0, "tn": 0, "fn": 0})
+	_rows_evaluated = 0
 
-	row = pd.json_normalize([record], sep=".")
 
-	for time_col in ("window.start", "window.end"):
-		if time_col in row.columns:
-			row[time_col] = pd.to_datetime(row[time_col], unit="s", utc=True)
-
-	df = pd.concat([df, row], ignore_index=True)
-
-	if len(df) > MAX_ENTRIES:
-		df = df.iloc[-MAX_ENTRIES:].reset_index(drop=True)
+def _flatten_record(record: dict, prefix: str = "") -> dict:
+	"""Flatten nested JSON telemetry into dot-separated keys matching training CSV columns."""
+	flat = {}
+	for key, value in record.items():
+		full_key = f"{prefix}.{key}" if prefix else key
+		if isinstance(value, dict):
+			flat.update(_flatten_record(value, full_key))
+		else:
+			flat[full_key] = value
+	return flat
 
 
 def _parse_fault_names(value):
@@ -73,51 +85,53 @@ def _safe_div(numerator: int, denominator: int) -> float:
 	return numerator / denominator if denominator else 0.0
 
 
-def _print_current_prediction() -> None:
-	"""Run anomaly detection on current buffer and print the latest prediction."""
-	if detector_model is None or len(df) == 0:
-		return
+def _update_counts(counts: dict[str, int], is_actual: bool, is_predicted: bool) -> None:
+	if is_actual and is_predicted:
+		counts["tp"] += 1
+	elif (not is_actual) and is_predicted:
+		counts["fp"] += 1
+	elif (not is_actual) and (not is_predicted):
+		counts["tn"] += 1
+	else:
+		counts["fn"] += 1
+
+
+def _evaluate_record(record: dict) -> None:
+	"""Run online detection for one incoming message and update streaming metrics."""
+	global _rows_evaluated
+
+	flat = _flatten_record(record)
+	_context_rows.append(flat)
 
 	try:
-		predicted_faults = detector_model(df)
-	except (KeyError, ValueError, TypeError) as exc:
-		print(f"Prediction unavailable for current buffer: {exc}")
+		predicted_faults = detect(pd.DataFrame(_context_rows))
+	except (KeyError, ValueError, TypeError, RuntimeError) as exc:
+		print(f"Prediction unavailable for message #{_rows_evaluated + 1}: {exc}")
 		return
+
+	actual_faults = _parse_fault_names(flat.get("faults.last_active", []))
+	_rows_evaluated += 1
+
+	for fault in FAULT_NAMES:
+		_update_counts(_per_fault_counts[fault], fault in actual_faults, fault in predicted_faults)
+	_update_counts(_overall_counts, len(actual_faults) > 0, len(predicted_faults) > 0)
 
 	if predicted_faults:
-		print(f"Predicted anomaly type(s): {', '.join(predicted_faults)}")
+		print(f"[#{_rows_evaluated}] Predicted anomaly type(s): {', '.join(predicted_faults)}")
 	else:
-		print("Predicted anomaly type(s): none")
+		print(f"[#{_rows_evaluated}] Predicted anomaly type(s): none")
 
 
-def print_metrics(frame: pd.DataFrame, detector) -> None:
-	"""Compute and print per-fault and overall classification metrics."""
-	if len(frame) == 0:
-		print("No messages received before disconnect; no metrics to report.")
+def print_metrics() -> None:
+	"""Print streaming per-fault and overall classification metrics."""
+	if _rows_evaluated == 0:
+		print("No messages evaluated before disconnect; no metrics to report.")
 		return
-
-	if "faults.last_active" not in frame.columns:
-		frame = frame.copy()
-		frame["faults.last_active"] = [[] for _ in range(len(frame))]
-
-	predicted_faults = detector.alarms(frame)
-	actual_faults = [_parse_fault_names(v) for v in frame["faults.last_active"].tolist()]
 
 	print("\n=== Per-Fault Metrics ===")
 	for fault in FAULT_NAMES:
-		tp = fp = tn = fn = 0
-		for actual, predicted in zip(actual_faults, predicted_faults):
-			is_actual = fault in actual
-			is_predicted = fault in predicted
-
-			if is_actual and is_predicted:
-				tp += 1
-			elif (not is_actual) and is_predicted:
-				fp += 1
-			elif (not is_actual) and (not is_predicted):
-				tn += 1
-			else:
-				fn += 1
+		c = _per_fault_counts[fault]
+		tp, fp, tn, fn = c["tp"], c["fp"], c["tn"], c["fn"]
 
 		precision = _safe_div(tp, tp + fp)
 		recall = _safe_div(tp, tp + fn)
@@ -133,21 +147,8 @@ def print_metrics(frame: pd.DataFrame, detector) -> None:
 			f"specificity={specificity:.4f} accuracy={accuracy:.4f} f1={f1:.4f}"
 		)
 
-	# Overall any-fault binary metrics.
-	tp = fp = tn = fn = 0
-	for actual, predicted in zip(actual_faults, predicted_faults):
-		has_actual = len(actual) > 0
-		has_predicted = len(predicted) > 0
-
-		if has_actual and has_predicted:
-			tp += 1
-		elif (not has_actual) and has_predicted:
-			fp += 1
-		elif (not has_actual) and (not has_predicted):
-			tn += 1
-		else:
-			fn += 1
-
+	c = _overall_counts
+	tp, fp, tn, fn = c["tp"], c["fp"], c["tn"], c["fn"]
 	precision = _safe_div(tp, tp + fp)
 	recall = _safe_div(tp, tp + fn)
 	specificity = _safe_div(tn, tn + fp)
@@ -160,12 +161,13 @@ def print_metrics(frame: pd.DataFrame, detector) -> None:
 		f"precision={precision:.4f} recall={recall:.4f} "
 		f"specificity={specificity:.4f} accuracy={accuracy:.4f} f1={f1:.4f}"
 	)
-	print(f"\nRows evaluated: {len(frame)}")
+	print(f"\nRows evaluated: {_rows_evaluated}")
 
 
 def on_connect(client, userdata, flags, reason_code, *extra):
 	"""Subscribe once the broker connection succeeds (Paho v1/v2 compatible)."""
-	if reason_code == 0:
+	is_failure = getattr(reason_code, "is_failure", reason_code != 0)
+	if not is_failure:
 		result, _ = client.subscribe(TOPIC)
 		if result != mqtt.MQTT_ERR_SUCCESS:
 			print(f"Could not subscribe to {TOPIC} (error {result}).")
@@ -182,9 +184,7 @@ def on_message(client, userdata, msg):
 		record = json.loads(msg.payload.decode("utf-8"))
 		if not isinstance(record, dict):
 			raise ValueError("Expected the MQTT JSON payload to be an object")
-		append_record(record)
-		print(f"Received and stored, now have {len(df)} entries")
-		_print_current_prediction()
+		_evaluate_record(record)
 	except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
 		print(f"Ignoring invalid JSON message: {exc}")
 
@@ -196,20 +196,17 @@ def on_disconnect(client, userdata, *args):
 
 def main(stream_name: str):
 	global TOPIC
-	global df
-	global detector_model
-	df = pd.DataFrame()
+	_reset_state()
 	disconnected.clear()
 
 	TOPIC = f"bioreactor_sim/{stream_name}/telemetry/summary"
 
-	# Learn once from fault-free training data.
-	training_path = Path(__file__).with_name("nofaults.csv")
+	# Train frozen ARX detector once from fault-free training data.
+	training_path = "online_data/nofaults_large.csv"
 	training_df = pd.read_csv(training_path)
-	detector_model = learn(training_df)
+	learn(training_df)
 
-	# Use the same MQTT callback API pattern as get_dataframe.py.
-	client = mqtt.Client()
+	client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 	client.on_connect = on_connect
 	client.on_message = on_message
 	client.on_disconnect = on_disconnect
@@ -231,7 +228,7 @@ def main(stream_name: str):
 	finally:
 		client.disconnect()
 
-	print_metrics(df, detector_model)
+	print_metrics()
 
 
 if __name__ == "__main__":
